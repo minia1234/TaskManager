@@ -40,6 +40,10 @@ internal sealed class DataWorker : IDisposable
     private readonly ProcessEventTracker _tracker = new();
     private readonly AlertRules _alerts = new();
     private readonly GameSessionTracker _games = new();
+    private readonly AutoRuleApplier _rules = new();
+    private readonly StartupWatch _startupWatch = new();
+    private int _startupBusy;
+    private DateTime _lastStartupCheck = DateTime.Now; // 시작 직후 열거로 부하를 주지 않도록 첫 점검은 1분 뒤
     private readonly EtwMonitor _etw = new();
     private volatile bool _alertsOnly;
     private double? _cpuTemp;
@@ -129,6 +133,8 @@ internal sealed class DataWorker : IDisposable
     // 프로세스 목록을 트리(부모 아래 자식)로 보여 줄지. 켜면 "이름별 합산"은 적용되지 않는다.
     public void SetAlertExclusions(IEnumerable<string> names) =>
         _alerts.Excluded = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
+
+    public void SetAutoRules(IEnumerable<AutoRule> rules) => _rules.SetRules(rules);
 
     public void SetTree(bool tree)
     {
@@ -309,19 +315,23 @@ internal sealed class DataWorker : IDisposable
             _etw.State == EtwState.Running ? rates : null, Win32.HungWindowProcesses());
         EtwLatest.Publish(frames, rates, _etw.Totals(), _etw.State, _etw.Status);
         var games = _games.Update(now, snap, perf, gpus, frames, Win32.ForegroundWindowState());
-        var recorded = new List<ActivityEvent>(events.Count + alerts.Count + games.Count);
+        var applied = _rules.Apply(now, snap.Processes);
+        var recorded = new List<ActivityEvent>(events.Count + alerts.Count + games.Count + applied.Count);
         recorded.AddRange(events);
         recorded.AddRange(alerts);
         recorded.AddRange(games);
+        recorded.AddRange(applied);
         _activity.Add(recorded);
         if (alerts.Count > 0)
         {
-            var last = alerts[^1];
-            lock (_alertGate)
-            {
-                _alertText = $"{now:HH:mm:ss} {last.Subject}: {last.Detail}";
-                _alertAt = now;
-            }
+            SetAlertText(now, alerts[^1]);
+        }
+
+        // 창이 숨어 있어도 돈다. 작업 스케줄러 열거가 느릴 수 있어 샘플 루프 밖의 작업으로 돌린다.
+        if (now - _lastStartupCheck >= StartupWatch.Interval && Interlocked.CompareExchange(ref _startupBusy, 1, 0) == 0)
+        {
+            _lastStartupCheck = now;
+            Task.Run(CheckStartupItems);
         }
 
         if (now - _lastResourceWrite >= ResourceLog.Interval && perf.Memory.Total > 0)
@@ -337,6 +347,37 @@ internal sealed class DataWorker : IDisposable
                 gpuPercent,
                 gpus.Select(g => g.TemperatureC).Max(),
                 gpus.Count > 0 ? gpus.Sum(g => g.VramUsedBytes ?? 0) : null));
+        }
+    }
+
+    private void SetAlertText(DateTime now, ActivityEvent alert)
+    {
+        lock (_alertGate)
+        {
+            _alertText = $"{now:HH:mm:ss} {alert.Subject}: {alert.Detail}";
+            _alertAt = now;
+        }
+    }
+
+    private void CheckStartupItems()
+    {
+        try
+        {
+            var now = DateTime.Now;
+            var found = _startupWatch.Check(now, _alerts.Excluded);
+            if (found.Count > 0)
+            {
+                _activity.Add(found);
+                SetAlertText(now, found[^1]);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            FreezeLog.Write($"시작 프로그램 감시 실패: {ex.GetType().Name} {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _startupBusy, 0);
         }
     }
 

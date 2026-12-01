@@ -35,6 +35,7 @@ internal static class RowBuilders
         new("private", "개인 작업 세트", 120, Right: true),
         new("eco", "효율성 모드", 100),
         new("desc", "설명", 240),
+        new("sign", "서명", 90),
         new("path", "경로", 320),
         new("cmd", "명령줄", 420),
     };
@@ -54,10 +55,11 @@ internal static class RowBuilders
         new("threads", "스레드", 70, Right: true),
         new("arch", "아키텍처", 80),
         new("eco", "효율성 모드", 100),
+        new("sign", "서명", 90),
         new("desc", "설명", 260),
     };
 
-    public static readonly string[] DefaultDetailColumns = { "name", "pid", "status", "user", "cpu", "private", "gpu", "arch", "desc" };
+    public static readonly string[] DefaultDetailColumns = { "name", "pid", "status", "user", "cpu", "private", "gpu", "arch", "sign", "desc" };
 
     public static readonly ColumnDef[] HistoryColumns =
     {
@@ -146,6 +148,24 @@ internal static class RowBuilders
                     group.Children.Add(ProcessRow(member, info, "    ", new ProcTarget(member.Name, new[] { member }, false), gpu));
                 }
 
+                if (group.Children.Count > 0)
+                {
+                    // 묶음은 구성원 중 가장 나쁜 서명 상태(문제 > 없음 > 확인 중 > 서명됨)를 보이고, 상태가 섞여 있으면 (일부)를 붙인다.
+                    var signs = group.Children.Select(c => (int)c.Sort["sign"]!).Where(v => v >= 0).ToList();
+                    if (signs.Count == 0)
+                    {
+                        group.Cells["sign"] = "-";
+                        group.Sort["sign"] = -1;
+                    }
+                    else
+                    {
+                        int worst = signs.MaxBy(v => v == (int)SignState.Signed ? 0 : v == (int)SignState.Pending ? 1 : v);
+                        string label = Signatures.Label((SignState)worst);
+                        group.Cells["sign"] = signs.Distinct().Count() > 1 ? Strings.Fmt("{0} (일부)", label) : label;
+                        group.Sort["sign"] = worst;
+                    }
+                }
+
                 group.Icon = group.Children.Count > 0 ? group.Children[0].Icon : null;
                 rows.Add(group);
             }
@@ -156,11 +176,6 @@ internal static class RowBuilders
             {
                 rows.Add(ProcessRow(p, info, "", new ProcTarget(p.Name, new[] { p }, false), gpu));
             }
-        }
-
-        foreach (var e in s.RecentlyExited)
-        {
-            rows.Add(ExitedRow(e));
         }
 
         return rows;
@@ -258,6 +273,7 @@ internal static class RowBuilders
         ActivityLog.Start => Strings.Localize("시작"),
         ActivityLog.Exit => Strings.Localize("종료"),
         ActivityLog.Game => Strings.Localize("게임"),
+        ActivityLog.Rule => Strings.Localize("자동 규칙"),
         _ => Strings.Localize("경고"),
     };
 
@@ -429,20 +445,23 @@ internal static class RowBuilders
         row.Sort["path"] = detail.Path;
         row.Cells["cmd"] = detail.CommandLine;
         row.Sort["cmd"] = detail.CommandLine;
+        SetSign(row, detail.Path);
         return row;
     }
 
-    private static Row ExitedRow(ExitedProcess e)
+    // 서명 칸: 확인은 백그라운드라 처음엔 "확인 중"이고 다음 갱신 때 채워진다. 경로를 모르면 "-".
+    private static void SetSign(Row row, string path)
     {
-        var row = new Row { Key = $"exit:{e.Pid}:{e.ExitedAt.Ticks}", Tag = null, Fore = Color.Gray };
-        row.Cells["name"] = e.Name;
-        row.Sort["name"] = e.Name;
-        row.Cells["status"] = Strings.Fmt("종료됨 ({0:HH:mm:ss})", e.ExitedAt);
-        row.Cells["cpu"] = FormatPercent(e.LastCpuPercent);
-        row.Sort["cpu"] = e.LastCpuPercent;
-        row.Cells["pid"] = e.Pid.ToString();
-        row.Sort["pid"] = e.Pid;
-        return row;
+        if (path.Length == 0)
+        {
+            row.Cells["sign"] = "-";
+            row.Sort["sign"] = -1;
+            return;
+        }
+
+        var state = Signatures.Get(path);
+        row.Cells["sign"] = Signatures.Label(state);
+        row.Sort["sign"] = (int)state;
     }
 
     private static Row SystemRow(string key, string name, string status, double percent)

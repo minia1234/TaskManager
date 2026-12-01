@@ -470,6 +470,39 @@ internal sealed class RowGrid : Control
         SetVerticalValue(_vbar.Value - e.Delta / 120 * 3);
     }
 
+    // 선택은 한 행뿐이다. 보이는 열의 표시 글자를 탭으로 이어 머리글과 함께 복사한다.
+    public void CopySelected()
+    {
+        var row = RowAt(_selected);
+        if (row is null)
+        {
+            return;
+        }
+
+        try
+        {
+            Clipboard.SetText(BuildCopyText(_columns, new[] { row }));
+        }
+        catch (System.Runtime.InteropServices.ExternalException)
+        {
+            // 다른 프로그램이 클립보드를 쥐고 있으면 이번 복사는 건너뛴다.
+        }
+    }
+
+    // 탭·줄바꿈이 셀 안에 있으면 열이 밀리므로 공백으로 바꾼다.
+    internal static string BuildCopyText(IReadOnlyList<ColumnDef> columns, IEnumerable<Row> rows)
+    {
+        static string Clean(string s) => s.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
+
+        var lines = new List<string> { string.Join('\t', columns.Select(c => Clean(Strings.Localize(c.Header)))) };
+        foreach (var row in rows)
+        {
+            lines.Add(string.Join('\t', columns.Select(c => Clean(row.Cells.GetValueOrDefault(c.Key) ?? ""))));
+        }
+
+        return string.Join("\r\n", lines);
+    }
+
     protected override bool IsInputKey(Keys keyData) =>
         keyData is Keys.Up or Keys.Down or Keys.PageUp or Keys.PageDown or Keys.Home or Keys.End
         || base.IsInputKey(keyData);
@@ -477,6 +510,13 @@ internal sealed class RowGrid : Control
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
+        if (e.KeyData == (Keys.Control | Keys.C))
+        {
+            CopySelected();
+            e.Handled = true;
+            return;
+        }
+
         if (_rows.Count == 0)
         {
             return;

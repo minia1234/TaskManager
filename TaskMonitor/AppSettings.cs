@@ -19,6 +19,7 @@ internal sealed class AppSettings
         System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ko" ? "ko" : "en";
     public bool CloseToTray { get; set; }                  // X 단추로 끄지 않고 트레이에 숨기기
     public List<string> AlertExclusions { get; set; } = new(); // 프로세스별 경고를 내지 않을 프로그램 이름
+    public List<AutoRule> AutoRules { get; set; } = new();  // 프로그램별 자동 우선 순위·효율 모드
     public bool MiniWindow { get; set; }                   // 항상 위 미니 창을 띄워 둔다
     public int? MiniX { get; set; }
     public int? MiniY { get; set; }
@@ -37,6 +38,8 @@ internal sealed class AppSettings
                 // 손으로 고친 파일에 "Columns": null이 있어도 시작이 죽지 않게 한다.
                 loaded.Columns ??= new();
                 loaded.AlertExclusions ??= new();
+                loaded.AutoRules ??= new();
+                loaded.AutoRules.RemoveAll(r => r is null || string.IsNullOrEmpty(r.Name));
                 return loaded;
             }
         }

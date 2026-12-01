@@ -277,6 +277,7 @@ internal sealed class MainForm : Form
                 _settings.GroupProcesses, _settings.LogEnabled, _settings.ThresholdPercent);
             _worker.SetTree(_settings.ProcessTree);
             _worker.SetAlertExclusions(_settings.AlertExclusions);
+            _worker.SetAutoRules(_settings.AutoRules);
             _worker.Start();
             StartWatchdog();
             if (_settings.MiniWindow)
@@ -524,6 +525,31 @@ internal sealed class MainForm : Form
             }
         };
         options.DropDownItems.Add(exclusions);
+        // 자동 규칙 목록: 항목을 누르면 확인 후 규칙을 지운다. 추가는 프로세스 우클릭 > 자동 규칙.
+        var autoRules = new ToolStripMenuItem(Strings.Localize("자동 규칙 목록"));
+        autoRules.DropDownItems.Add(new ToolStripMenuItem("-"));
+        autoRules.DropDownOpening += (_, _) =>
+        {
+            autoRules.DropDownItems.Clear();
+            foreach (var rule in _settings.AutoRules.OrderBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToList())
+            {
+                string name = rule.Name;
+                autoRules.DropDownItems.Add(new ToolStripMenuItem($"{name}  -  {rule.Describe()}", null, (_, _) =>
+                {
+                    if (MessageBox.Show(this, Strings.Fmt("{0}의 자동 규칙을 지울까요?", name), Strings.Localize("자동 규칙"),
+                            MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                    {
+                        SetAutoRule(name, null);
+                    }
+                }));
+            }
+
+            if (autoRules.DropDownItems.Count == 0)
+            {
+                autoRules.DropDownItems.Add(new ToolStripMenuItem(Strings.Localize("없음")) { Enabled = false });
+            }
+        };
+        options.DropDownItems.Add(autoRules);
         options.DropDownItems.Add(new ToolStripSeparator());
 
         var speed = new ToolStripMenuItem("업데이트 속도");
@@ -561,6 +587,8 @@ internal sealed class MainForm : Form
         view.DropDownItems.Add(Item("새로 고침", () => _worker?.RequestNow(), Keys.F5));
         view.DropDownItems.Add(Item("열 선택...", ChooseColumns));
         view.DropDownItems.Add(Item("절전을 막는 프로그램...", ShowPowerRequests));
+        view.DropDownItems.Add(Item("파일을 잡고 있는 프로그램 찾기...", () => FindFileLockers(false)));
+        view.DropDownItems.Add(Item("폴더를 잡고 있는 프로그램 찾기...", () => FindFileLockers(true)));
         _miniMenu.Checked = _settings.MiniWindow;
         _miniMenu.Click += (_, _) => SetMiniWindow(_miniMenu.Checked);
         view.DropDownItems.Add(_miniMenu);
@@ -587,6 +615,7 @@ internal sealed class MainForm : Form
         help.DropDownItems.Add(Item("단축키", () => MessageBox.Show(this,
             Strings.Localize("Ctrl+Shift+Alt+T   어디서든 TaskMonitor 불러오기") + Environment.NewLine
             + Strings.Localize("Ctrl+F   검색") + Environment.NewLine
+            + Strings.Localize("Ctrl+C   선택한 행 복사") + Environment.NewLine
             + Strings.Localize("Ctrl+1 ~ Ctrl+8   페이지 이동") + Environment.NewLine
             + Strings.Localize("Delete   선택한 작업 끝내기") + Environment.NewLine
             + Strings.Localize("Ctrl+N   새 작업 실행") + Environment.NewLine
@@ -668,6 +697,24 @@ internal sealed class MainForm : Form
         }
     }
 
+    // 차단은 먼저 확인을 받는다. UAC 대기가 길 수 있어 백그라운드로 돌리고 결과는 RunBackground가 알린다.
+    private void ToggleInternetBlock(string path, bool block)
+    {
+        if (block && MessageBox.Show(this,
+                Strings.Fmt("Windows 방화벽에 이 프로그램의 들어오기·나가기 차단 규칙을 만듭니다. UAC 확인이 뜹니다.\n{0}\n\n차단할까요?", path),
+                Strings.Localize("인터넷 차단"), MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        RunBackground(block ? "인터넷 차단" : "인터넷 차단 해제", () => InternetBlock.SetAsync(path, block).GetAwaiter().GetResult() switch
+        {
+            true => null,
+            null => Strings.Localize("관리자 확인(UAC)이 취소되어 바꾸지 않았습니다."),
+            _ => Strings.Localize("방화벽 규칙을 바꾸지 못했습니다."),
+        });
+    }
+
     // 원하는 상태가 되면 true.
     private bool SetTaskManagerReplaced(bool on)
     {
@@ -730,6 +777,15 @@ internal sealed class MainForm : Form
         {
             MessageBox.Show(this, Strings.Localize("시스템 설정을 되돌리지 못해 제거를 멈췄습니다."), Strings.Localize("TaskMonitor 제거"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
+        }
+
+        if (InternetBlock.AnyRules())
+        {
+            // 규칙이 있을 때만 UAC를 한 번 더 띄운다. 취소하거나 실패해도 규칙은 방화벽 설정에 남아 직접 지울 수 있다.
+            if (Task.Run(InternetBlock.RemoveAllAsync).GetAwaiter().GetResult() != true)
+            {
+                MessageBox.Show(this, Strings.Localize("방화벽 차단 규칙을 지우지 못했습니다. Windows 방화벽 고급 설정의 \"TaskMonitor\" 그룹에서 직접 지우세요."), Strings.Localize("TaskMonitor 제거"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         try
@@ -1181,6 +1237,11 @@ internal sealed class MainForm : Form
             menu.Items.Add(Item("Windows 탐색기 다시 시작", () => RestartExplorer(target)));
         }
 
+        if (!target.IsGroup && target.Members[0].Pid != Environment.ProcessId && !string.IsNullOrEmpty(ProcessInfoCache.PathOf(first.Pid)))
+        {
+            menu.Items.Add(Item("다시 시작", () => RestartTarget(target)));
+        }
+
         bool suspended = target.Members.All(m => m.Suspended);
         menu.Items.Add(Item(suspended ? "일시 중단 해제" : "일시 중단", () => SuspendTarget(target, !suspended)));
         menu.Items.Add(new ToolStripSeparator());
@@ -1202,6 +1263,16 @@ internal sealed class MainForm : Form
         menu.Items.Add(priority);
         menu.Items.Add(Item("선호도 설정...", () => ChangeAffinity(target)));
         menu.Items.Add(new ToolStripSeparator());
+        string? exePath = ProcessInfoCache.PathOf(first.Pid);
+        if (!string.IsNullOrEmpty(exePath))
+        {
+            // 메뉴를 만들 때만 한 번 조회한다(방화벽 COM).
+            bool blocked = InternetBlock.IsBlocked(exePath);
+            var block = Item("인터넷 차단", () => ToggleInternetBlock(exePath, !blocked));
+            block.Checked = blocked;
+            menu.Items.Add(block);
+        }
+
         menu.Items.Add(Item("덤프 파일 만들기", () => DumpTarget(target)));
         menu.Items.Add(Item("파일 위치 열기", () => RunBackground("파일 위치 열기", () => Attempt(() => ProcessActions.OpenFileLocation(ProcessInfoCache.PathOf(first.Pid))))));
         menu.Items.Add(Item("온라인 검색", () => RunBackground("온라인 검색", () => Attempt(() => ProcessActions.SearchOnline(target.Name)))));
@@ -1211,6 +1282,28 @@ internal sealed class MainForm : Form
         var exclude = Item("경고에서 제외", () => SetAlertExcluded(target.Name, !_settings.AlertExclusions.Contains(target.Name, StringComparer.OrdinalIgnoreCase)));
         exclude.Checked = _settings.AlertExclusions.Contains(target.Name, StringComparer.OrdinalIgnoreCase);
         menu.Items.Add(exclude);
+
+        var auto = new ToolStripMenuItem(Strings.Localize("자동 규칙"));
+        var existing = _settings.AutoRules.FirstOrDefault(r => r.Name.Equals(target.Name, StringComparison.OrdinalIgnoreCase));
+        var autoEco = Item("항상 효율 모드", () => SetAutoRule(target.Name, (existing ?? new AutoRule(target.Name)) with { Efficiency = existing?.Efficiency == true ? null : true }));
+        autoEco.Checked = existing?.Efficiency == true;
+        auto.DropDownItems.Add(autoEco);
+        var always = new ToolStripMenuItem(Strings.Localize("항상 우선 순위"));
+        foreach (var level in Enum.GetValues<PriorityLevel>())
+        {
+            var item = Item(ProcessActions.PriorityName(level), () => SetAutoRule(target.Name, (existing ?? new AutoRule(target.Name)) with { Priority = existing?.Priority == level ? null : level }));
+            item.Checked = existing?.Priority == level;
+            always.DropDownItems.Add(item);
+        }
+
+        auto.DropDownItems.Add(always);
+        if (existing is not null)
+        {
+            auto.DropDownItems.Add(new ToolStripSeparator());
+            auto.DropDownItems.Add(Item("규칙 지우기", () => SetAutoRule(target.Name, null)));
+        }
+
+        menu.Items.Add(auto);
 
         if (!target.IsGroup)
         {
@@ -1352,6 +1445,19 @@ internal sealed class MainForm : Form
         _worker?.SetAlertExclusions(_settings.AlertExclusions);
     }
 
+    // 규칙이 비면(효율 모드와 우선 순위 모두 null) 지운다. 바뀐 규칙은 떠 있는 프로세스에도 다시 걸린다.
+    private void SetAutoRule(string name, AutoRule? rule)
+    {
+        _settings.AutoRules.RemoveAll(r => r.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        if (rule is { Efficiency: not null } or { Priority: not null })
+        {
+            _settings.AutoRules.Add(rule);
+        }
+
+        _settings.Save();
+        _worker?.SetAutoRules(_settings.AutoRules);
+    }
+
     private void SuspendTarget(ProcTarget target, bool suspend)
     {
         string title = Strings.Localize(suspend ? "일시 중단" : "일시 중단 해제");
@@ -1404,6 +1510,20 @@ internal sealed class MainForm : Form
 
             return null;
         });
+    }
+
+    private void RestartTarget(ProcTarget target)
+    {
+        var answer = MessageBox.Show(this,
+            Strings.Fmt("{0}을(를) 끝내고 다시 시작하시겠습니까?", target.Name) + Environment.NewLine + Strings.Localize("저장되지 않은 데이터는 잃을 수 있습니다."),
+            Strings.Localize("다시 시작"), MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+        if (answer != DialogResult.Yes)
+        {
+            return;
+        }
+
+        var key = target.Members[0].Key;
+        RunBackground("다시 시작", () => Attempt(() => ProcessActions.Restart(key)));
     }
 
     private void EndTarget(ProcTarget target, bool tree)
@@ -1588,6 +1708,67 @@ internal sealed class MainForm : Form
             string note = IsElevated() ? "" : Strings.Localize("관리자 권한이 필요합니다. 파일 > 관리자 권한으로 다시 실행 후 다시 여세요.") + Environment.NewLine + Environment.NewLine;
             string body = note + text;
             new ProcessAnalysisForm(Strings.Localize("절전을 막는 프로그램"), () => body).Show(this);
+        });
+    }
+
+    // 파일·폴더를 잡고 있는 프로그램을 찾아 목록으로 보여 준다. 끝내기는 시작 시각으로 같은 프로세스인지 확인한다.
+    private void FindFileLockers(bool folder)
+    {
+        string[] paths = Array.Empty<string>();
+        string? folderPath = null;
+        string note = "";
+        if (folder)
+        {
+            using var dialog = new FolderBrowserDialog();
+            if (dialog.ShowDialog(this) != DialogResult.OK)
+            {
+                return;
+            }
+
+            folderPath = dialog.SelectedPath;
+        }
+        else
+        {
+            using var dialog = new OpenFileDialog { CheckFileExists = true };
+            if (dialog.ShowDialog(this) != DialogResult.OK)
+            {
+                return;
+            }
+
+            paths = new[] { dialog.FileName };
+        }
+
+        List<FileLocker>? found = null;
+        RunBackground("파일을 잡고 있는 프로그램 찾기", () => Attempt(() =>
+        {
+            // 폴더 열거도 오래 걸릴 수 있어 작업 스레드에서 한다.
+            if (folderPath is not null)
+            {
+                paths = FileLocks.FilesIn(folderPath, out bool capped).ToArray();
+                if (capped)
+                {
+                    note = Strings.Fmt("파일이 많아 처음 {0}개만 확인했습니다.", FileLocks.MaxFiles);
+                }
+            }
+
+            found = FileLocks.Find(paths);
+        }), () =>
+        {
+            if (found is null)
+            {
+                return;
+            }
+
+            if (found.Count == 0)
+            {
+                MessageBox.Show(this, (note + Environment.NewLine + Strings.Localize("잡고 있는 프로그램이 없습니다.")).Trim(),
+                    Strings.Localize("파일을 잡고 있는 프로그램"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            Dialogs.FileLockers(this, note, found,
+                l => RunBackground("작업 끝내기", () => Attempt(() => ProcessActions.EndTask(new ProcessKey(l.Pid, l.CreateTime)))),
+                l => GoToDetails(l.Pid));
         });
     }
 

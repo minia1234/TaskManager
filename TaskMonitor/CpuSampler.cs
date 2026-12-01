@@ -21,8 +21,6 @@ internal sealed record ProcessUsage(
     public ProcessKey Key => new(Pid, CreateTime);
 }
 
-internal sealed record ExitedProcess(int Pid, string Name, double LastCpuPercent, DateTime ExitedAt);
-
 // 같은 이름의 프로세스들을 합친 값 (예: ShaderCompileWorker.exe 29개)
 internal sealed record ProcessGroup(string Name, int Count, double CpuPercent, long WorkingSetBytes, long PrivateBytes, double DiskBytesPerSec, int Threads);
 
@@ -38,7 +36,6 @@ internal sealed record Snapshot(
     double[] PerCpuPercent,
     IReadOnlyList<ProcessUsage> Processes,
     IReadOnlyList<ProcessGroup> Groups,
-    IReadOnlyList<ExitedProcess> RecentlyExited,
     int ProcessCount,
     int TotalThreads,
     int TotalHandles,
@@ -64,8 +61,6 @@ internal sealed class CpuSampler
 {
     // SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION 1개의 크기 (x64)
     private const int ProcessorPerfEntrySize = 48;
-    private const double ExitedMinPercent = 1.0;
-    private static readonly TimeSpan ExitedKeepTime = TimeSpan.FromSeconds(60);
 
     private readonly record struct PrevProcess(long CpuTime, long IoBytes, string Name, double Percent);
     private sealed record CpuTimes(long[] Capacity, long[] Idle, long[] Dpc, long[] Interrupt, long[] User);
@@ -77,7 +72,6 @@ internal sealed class CpuSampler
     private CpuTimes? _prevCpu;
     private long _prevTicks;
     private Dictionary<(int Pid, long CreateTime), PrevProcess> _prevProcs = new();
-    private readonly List<ExitedProcess> _exited = new();
 
     // 첫 호출은 기준점만 잡고 null을 돌려준다. 델타가 있어야 퍼센트를 계산할 수 있다.
     public Snapshot? Sample()
@@ -149,18 +143,6 @@ internal sealed class CpuSampler
                 disk, r.Threads, r.Handles, r.SessionId, r.CreateTime, r.Suspended));
         }
 
-        // 이번 샘플에서 사라진 프로세스 중 직전에 CPU를 쓰던 것은 "최근 종료" 목록에 남긴다.
-        foreach (var (key, old) in _prevProcs)
-        {
-            if (!current.ContainsKey(key) && old.Percent >= ExitedMinPercent)
-            {
-                _exited.Add(new ExitedProcess(key.Pid, old.Name, old.Percent, DateTime.Now));
-            }
-        }
-
-        var nowDate = DateTime.Now;
-        _exited.RemoveAll(e => nowDate - e.ExitedAt > ExitedKeepTime);
-
         _prevCpu = cpu;
         _prevTicks = now;
         _prevProcs = current;
@@ -185,7 +167,7 @@ internal sealed class CpuSampler
 
         double unattributed = Math.Max(0, total - sumProcesses - dpcInt);
         return new Snapshot(total, dpcInt, unattributed, _logicalProcessors, perCpu, sorted, groups,
-            _exited.ToList(), processes.Count, totalThreads, totalHandles, userPercent, kernelPercent);
+            processes.Count, totalThreads, totalHandles, userPercent, kernelPercent);
     }
 
     private void Remember(CpuTimes cpu, List<ProcessRaw> raws, long now)

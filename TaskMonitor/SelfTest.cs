@@ -26,6 +26,48 @@ internal static class SelfTest
             }
         }
 
+        string lockFile = Path.Combine(Path.GetTempPath(), "TaskMonitorLock-" + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            using var held = new FileStream(lockFile, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+            var lockers = FileLocks.Find(new[] { lockFile });
+            Check("파일 잠금 찾기", lockers.Any(l => l.Pid == Environment.ProcessId && l.CreateTime == ProcessActions.KeyOf(l.Pid).CreateTime), $"{lockers.Count}개");
+        }
+        catch (Exception ex)
+        {
+            Check("파일 잠금 찾기", false, ex.Message);
+        }
+        finally
+        {
+            try { File.Delete(lockFile); } catch (IOException) { }
+        }
+
+        var copyRow = new Row { Key = "a" };
+        copyRow.Cells["name"] = "a\tb";
+        copyRow.Cells["pid"] = "42";
+        string copied = RowGrid.BuildCopyText(new[] { new ColumnDef("name", "NAME", 10), new ColumnDef("pid", "PID", 10) }, new[] { copyRow });
+        Check("행 복사 텍스트", copied == "NAME\tPID\r\na b\t42", copied.Replace("\t", "<T>"));
+        var sp1 = ProcessActions.SplitCommandLine(@"""C:\a b\x.exe"" -arg ""q 1""");
+        var sp2 = ProcessActions.SplitCommandLine(@"C:\x.exe");
+        var sp3 = ProcessActions.SplitCommandLine(@"""C:\x.exe""");
+        var sp4 = ProcessActions.SplitCommandLine("x.exe /a /b");
+        Check("명령줄 나누기", sp1 == (@"C:\a b\x.exe", @"-arg ""q 1""") && sp2 == (@"C:\x.exe", "") && sp3 == (@"C:\x.exe", "") && sp4 == ("x.exe", "/a /b"),
+            $"{sp1} {sp2} {sp3} {sp4}");
+
+        Check("인터넷 차단 규칙 이름/따옴표", InternetBlock.RuleName(@"C:.exe") == @"TaskMonitor Block: C:.exe" && InternetBlock.Quote("it's") == "'it''s'", InternetBlock.Quote("it's"));
+
+        string systemDll = Path.Combine(Environment.SystemDirectory, "kernel32.dll");
+        string junkExe = Path.Combine(Path.GetTempPath(), "TaskMonitorSelfTest-" + Guid.NewGuid().ToString("N") + ".exe");
+        File.WriteAllBytes(junkExe, new byte[2048]);
+        try
+        {
+            Check("서명 확인", Signatures.Verify(systemDll) == SignState.Signed && Signatures.Verify(junkExe) != SignState.Signed, $"{Signatures.Verify(systemDll)} / {Signatures.Verify(junkExe)}");
+        }
+        finally
+        {
+            File.Delete(junkExe);
+        }
+
         var self = Process.GetCurrentProcess();
         var cache = new ProcessInfoCache();
         cache.BeginTick(10);
@@ -166,6 +208,23 @@ internal static class SelfTest
         catch (Exception ex)
         {
             Check("효율 모드 해제 시 이전 우선 순위 복원", false, ex.Message);
+        }
+
+        // 자동 규칙: 새 프로세스에 한 번만 걸고, 같은 프로세스에는 다시 걸지 않는다.
+        try
+        {
+            var applier = new AutoRuleApplier();
+            applier.SetRules(new[] { new AutoRule(child.Name, PriorityLevel.BelowNormal) });
+            var first = applier.Apply(DateTime.Now, new[] { child });
+            bool set = ProcessActions.GetPriority(child.Pid) == PriorityLevel.BelowNormal;
+            ProcessActions.SetPriority(childKey, PriorityLevel.Normal);
+            var second = applier.Apply(DateTime.Now, new[] { child });
+            Check("자동 규칙 한 번만 적용", first.Count == 1 && first[0].Kind == ActivityLog.Rule && set
+                && second.Count == 0 && ProcessActions.GetPriority(child.Pid) == PriorityLevel.Normal, $"첫 {first.Count}, 둘째 {second.Count}");
+        }
+        catch (Exception ex)
+        {
+            Check("자동 규칙 한 번만 적용", false, ex.Message);
         }
 
         try
@@ -507,7 +566,7 @@ internal static class SelfTest
         ProcessUsage Usage(int pid, int parentPid, string name, long createTime) =>
             new(pid, parentPid, name, 0, 0, 0, 0, 1, 1, 1, createTime);
         Snapshot Snap(double cpu) => new(cpu, 0, 0, 8, Array.Empty<double>(),
-            new[] { Usage(300, 1, "hog.exe", 500) }, Array.Empty<ProcessGroup>(), Array.Empty<ExitedProcess>(), 1, 1, 1, cpu, 0);
+            new[] { Usage(300, 1, "hog.exe", 500) }, Array.Empty<ProcessGroup>(), 1, 1, 1, cpu, 0);
         PerfSnapshot Perf(double ramPercent) => PerfSnapshot.Empty with
         {
             Memory = new MemoryStats(100, (long)(100 - ramPercent), 0, 0, 0, 0, 0),
@@ -579,6 +638,19 @@ internal static class SelfTest
                 new ActivityEvent(stamp, ActivityLog.Start, "beta.exe", "PID 200", 200),
             });
             var ranged = activity.ReadRange(stamp.AddMinutes(-1), stamp.AddMinutes(1));
+            {
+                StartupRow Run(string n, string c) => new(n, c, "", true, Microsoft.Win32.RegistryHive.CurrentUser);
+                var a = Run("A", "a.exe");
+                var task = new StartupRow("T1", "t.exe", "", true, Microsoft.Win32.RegistryHive.CurrentUser, @"\T1");
+                var startBase = StartupWatch.Diff(null, new[] { a, task });
+                var next = StartupWatch.Diff(startBase.Known, new[] { a, task, Run("B", "b.exe") });
+                var changed = StartupWatch.Diff(next.Known, new[] { Run("A", "evil.exe") });
+                Check("새 시작 프로그램 비교",
+                    startBase.New.Count == 0 && startBase.Known.Count == 2 && next.New.Count == 1 && next.New[0].Name == "B"
+                    && changed.New.Count == 1 && changed.Known.Contains(StartupWatch.KeyOf(task)) && !changed.Known.Contains(StartupWatch.KeyOf(a)),
+                    $"기준점 {startBase.New.Count}건, 추가 {next.New.Count}건, 명령 변경 {changed.New.Count}건");
+            }
+
             Check("활동 기록 저장·읽기", activity.Recent().Count == 2 && ranged.Count == 2 && ranged[0].Kind == ActivityLog.Alert,
                 $"최근 {activity.Recent().Count}건, 기간 {ranged.Count}건");
 
@@ -595,7 +667,7 @@ internal static class SelfTest
 
             var treeSnap = new Snapshot(0, 0, 0, 8, Array.Empty<double>(),
                 new[] { Usage(100, 1, "root.exe", 1000), Usage(200, 100, "child.exe", 2000), Usage(300, 999, "orphan.exe", 3000) },
-                Array.Empty<ProcessGroup>(), Array.Empty<ExitedProcess>(), 3, 0, 0, 0, 0);
+                Array.Empty<ProcessGroup>(), 3, 0, 0, 0, 0);
             var treeRows = RowBuilders.ProcessTree(treeSnap, new ProcessInfoCache(), new Dictionary<int, double>());
             var rootRow = treeRows.FirstOrDefault(r => r.Key == "pid:100");
             bool treeOk = treeRows.Count == 4 && rootRow?.Children?.Count == 1 && rootRow.Children[0].Key == "pid:200"
@@ -617,7 +689,7 @@ internal static class SelfTest
             var hogT0 = new DateTime(2026, 10, 16, 13, 0, 0);
             var hog = new ProcessUsage(400, 1, "miner.exe", 70, 0, 0, 0, 1, 1, 1, 9000);
             var hogSnap = new Snapshot(70, 0, 0, 8, Array.Empty<double>(), new[] { hog }, Array.Empty<ProcessGroup>(),
-                Array.Empty<ExitedProcess>(), 1, 1, 1, 70, 0);
+                1, 1, 1, 70, 0);
             var h0 = hogRules.Evaluate(hogT0, hogSnap, PerfSnapshot.Empty, Array.Empty<GpuDetail>(), noDisks);
             var h1 = hogRules.Evaluate(hogT0.AddSeconds(21), hogSnap, PerfSnapshot.Empty, Array.Empty<GpuDetail>(), noDisks);
             var h2 = hogRules.Evaluate(hogT0.AddSeconds(22), hogSnap, PerfSnapshot.Empty, Array.Empty<GpuDetail>(), noDisks);
@@ -670,7 +742,7 @@ internal static class SelfTest
             var g0 = new DateTime(2026, 10, 16, 14, 0, 0);
             var gameSnap = new Snapshot(60, 0, 0, 8, Array.Empty<double>(),
                 new[] { new ProcessUsage(500, 1, "game.exe", 40, 0, 0, 0, 1, 1, 1, 100) },
-                Array.Empty<ProcessGroup>(), Array.Empty<ExitedProcess>(), 1, 1, 1, 60, 0);
+                Array.Empty<ProcessGroup>(), 1, 1, 1, 60, 0);
             var gamePerf = PerfSnapshot.Empty with
             {
                 Gpus = new[] { new GpuStats("GPU 0", 90, new Dictionary<string, double> { ["3D"] = 90 }, 0, 0, 0, 0, "0x0_0x1") },

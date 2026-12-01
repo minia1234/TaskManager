@@ -9,7 +9,7 @@ internal static class RecordJson
     internal static readonly JsonSerializerOptions Options = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 }
 
-// 활동 기록 한 건. Kind: start(프로세스 시작), exit(프로세스 종료), alert(경고).
+// 활동 기록 한 건. Kind: start(프로세스 시작), exit(프로세스 종료), alert(경고), game(게임 세션), rule(자동 규칙 적용).
 // 샘플링 주기 사이에 시작하고 끝난 짧은 프로세스는 잡히지 않는다(표시 주기가 기록 해상도다).
 internal sealed record ActivityEvent(DateTime Time, string Kind, string Subject, string Detail, int Pid);
 
@@ -19,6 +19,7 @@ internal sealed class ActivityLog
     public const string Exit = "exit";
     public const string Alert = "alert";
     public const string Game = "game";
+    public const string Rule = "rule";
 
     private const int RecentCapacity = 2000;
     private const long MaxFileBytes = 10L * 1024 * 1024;

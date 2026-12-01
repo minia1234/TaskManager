@@ -114,6 +114,55 @@ internal static class Dialogs
         return input.Text;
     }
 
+    // 파일을 잡고 있는 프로그램 목록. 고른 행을 끝내거나 세부 정보로 옮기는 일은 호출한 쪽이 맡는다.
+    public static void FileLockers(IWin32Window owner, string note, IReadOnlyList<FileLocker> lockers, Action<FileLocker> end, Action<FileLocker> details)
+    {
+        using var form = BaseForm("파일을 잡고 있는 프로그램", 620, 400);
+        var noteLabel = new Label { Text = note, Dock = DockStyle.Top, Height = note.Length == 0 ? 0 : 28, Padding = new Padding(8, 8, 8, 0) };
+        var list = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, MultiSelect = false, HideSelection = false, BackColor = Theme.Input, ForeColor = Theme.Fg };
+        list.Columns.Add(Strings.Localize("이름"), 200);
+        list.Columns.Add("PID", 70);
+        list.Columns.Add(Strings.Localize("종류"), 120);
+        list.Columns.Add(Strings.Localize("서비스 이름"), 160);
+        foreach (var l in lockers)
+        {
+            list.Items.Add(new ListViewItem(new[] { l.Name, l.Pid.ToString(), Strings.Localize(l.Kind), l.Service }) { Tag = l });
+        }
+
+        FileLocker? Selected() => list.SelectedItems.Count > 0 ? (FileLocker)list.SelectedItems[0].Tag! : null;
+        Button Make(string text, int width) => new() { Text = Strings.Localize(text), Width = width, FlatStyle = FlatStyle.Flat, BackColor = Theme.Input, ForeColor = Theme.Fg };
+        var endButton = Make("작업 끝내기", 110);
+        var goButton = Make("세부 정보로 이동", 130);
+        var close = Make("닫기", 90);
+        close.DialogResult = DialogResult.Cancel;
+        endButton.Click += (_, _) =>
+        {
+            if (Selected() is { } l && MessageBox.Show(form,
+                Strings.Fmt("{0} 작업을 끝내시겠습니까?", l.Name) + Environment.NewLine + Strings.Localize("저장되지 않은 데이터는 잃을 수 있습니다."),
+                Strings.Localize("작업 끝내기"), MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
+            {
+                end(l);
+            }
+        };
+        goButton.Click += (_, _) =>
+        {
+            if (Selected() is { } l)
+            {
+                details(l);
+                form.Close();
+            }
+        };
+        var row = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 48, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(8), BackColor = Theme.Nav };
+        row.Controls.Add(close);
+        row.Controls.Add(goButton);
+        row.Controls.Add(endButton);
+        form.CancelButton = close;
+        form.Controls.Add(list);
+        form.Controls.Add(noteLabel);
+        form.Controls.Add(row);
+        form.ShowDialog(owner);
+    }
+
     private static Form BaseForm(string title, int width, int height)
     {
         var form = new Form

@@ -84,6 +84,104 @@ internal static class ProcessActions
         }
     }
 
+    // 명령줄을 실행 파일과 인수로 나눈다(CommandLineToArgvW 규칙: 첫 토큰만 따옴표를 벗기고 나머지 인수는 원문 그대로 둔다).
+    internal static (string File, string Args) SplitCommandLine(string commandLine)
+    {
+        string s = commandLine.TrimStart();
+        if (s.Length == 0)
+        {
+            return ("", "");
+        }
+
+        int end;
+        string file;
+        if (s[0] == '"')
+        {
+            end = s.IndexOf('"', 1);
+            if (end < 0)
+            {
+                end = s.Length;
+            }
+
+            file = s[1..end];
+            end = Math.Min(end + 1, s.Length);
+        }
+        else
+        {
+            end = s.IndexOfAny([' ', (char)9]);
+            if (end < 0)
+            {
+                end = s.Length;
+            }
+
+            file = s[..end];
+        }
+
+        return (file, s[end..].TrimStart());
+    }
+
+    // 다시 시작: 경로와 명령줄을 끝내기 전에 읽어 두고, 끝내고, 종료를 기다린 뒤 같은 명령줄로 다시 실행한다.
+    internal static void Restart(ProcessKey key)
+    {
+        if (key.Pid == Environment.ProcessId)
+        {
+            throw new InvalidOperationException("Task Monitor 자신은 다시 시작할 수 없습니다.");
+        }
+
+        string path, commandLine;
+        IntPtr query = OpenVerified(key, Win32.ProcessQueryLimitedInformation);
+        try
+        {
+            // 세션 0(서비스·시스템)은 끝내면 서비스가 멈추고 단독 복사본은 SCM 밖에서 뜬다.
+            if (!Win32.ProcessIdToSessionId((uint)key.Pid, out uint session) || session == 0)
+            {
+                throw new InvalidOperationException("서비스나 시스템 프로세스는 다시 시작할 수 없습니다. 서비스는 서비스 탭에서 다시 시작하세요.");
+            }
+
+            // 상승한 Task Monitor가 일반 권한 프로세스를 띄우면 관리자 권한을 물려받는다.
+            if (MainForm.IsElevated() && !Win32.QueryElevated(query))
+            {
+                throw new InvalidOperationException("관리자 권한으로 실행 중이라 일반 권한 프로세스를 다시 시작하면 관리자 권한으로 뜹니다. 직접 다시 실행하세요.");
+            }
+
+            path = Win32.QueryFullImagePath(query);
+            commandLine = Win32.QueryCommandLine(query);
+        }
+        finally
+        {
+            Win32.CloseHandle(query);
+        }
+
+        if (path.Length == 0)
+        {
+            throw new InvalidOperationException("실행 파일 경로를 알 수 없어 다시 시작할 수 없습니다.");
+        }
+
+        EndTask(key);
+        // 끝난 뒤에는 같은 PID라도 생성 시각이 달라서 OpenVerified가 실패한다. 실패하면 이미 끝난 것으로 본다.
+        for (int i = 0; i < 50; i++)
+        {
+            try
+            {
+                Win32.CloseHandle(OpenVerified(key, Win32.ProcessQueryLimitedInformation));
+            }
+            catch
+            {
+                break;
+            }
+
+            Thread.Sleep(100);
+        }
+
+        // 실행 파일은 이미지 경로를 쓰고(상대 경로 명령줄 방지), 인수만 원문에서 가져온다.
+        var info = new ProcessStartInfo(path, SplitCommandLine(commandLine).Args)
+        {
+            UseShellExecute = true,
+            WorkingDirectory = Path.GetDirectoryName(path) ?? "",
+        };
+        Process.Start(info)?.Dispose();
+    }
+
     // 일시 중단과 다시 시작: 모든 스레드를 멈추거나 풀어 준다. 끝내기처럼 생성 시각을 먼저 확인한다.
     internal static void Suspend(ProcessKey key, bool suspend)
     {

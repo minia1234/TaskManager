@@ -24,6 +24,8 @@ internal static class ProcessAnalysisText
         sb.AppendLine(Strings.Fmt("이름        {0}", usage.Name));
         sb.AppendLine(Strings.Fmt("PID         {0}   부모 PID {1}", usage.Pid, usage.ParentPid));
         sb.AppendLine(Strings.Fmt("경로        {0}", detail.Path));
+        // 이 글은 화면 스레드에서 1초마다 만들므로 캐시된 백그라운드 확인을 쓴다(처음엔 "확인 중").
+        sb.AppendLine(Strings.Fmt("서명        {0}", detail.Path.Length == 0 ? "-" : Signatures.Label(Signatures.Get(detail.Path))));
         sb.AppendLine(Strings.Fmt("명령줄      {0}", detail.CommandLine));
         sb.AppendLine(Strings.Fmt("사용자      {0}   세션 {1}   {2}", detail.User, usage.SessionId, detail.Architecture));
         sb.AppendLine(Strings.Fmt("시작 시각   {0:yyyy-MM-dd HH:mm:ss}   실행 {1}", started, FormatSpan(DateTime.Now - started)));

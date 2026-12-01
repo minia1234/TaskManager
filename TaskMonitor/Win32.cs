@@ -379,6 +379,29 @@ internal static class Win32
         return domainLen > 0 ? $"{domain}\\{name}" : name.ToString();
     }
 
+    [DllImport("kernel32.dll")]
+    internal static extern bool ProcessIdToSessionId(uint pid, out uint session);
+
+    // 프로세스 토큰이 상승(관리자)된 것인지. 읽지 못하면 false.
+    internal static bool QueryElevated(IntPtr process)
+    {
+        if (!OpenProcessToken(process, TokenQuery, out IntPtr token))
+        {
+            return false;
+        }
+
+        IntPtr info = Marshal.AllocHGlobal(4);
+        try
+        {
+            return GetTokenInformation(token, 20, info, 4, out _) && Marshal.ReadInt32(info) != 0; // 20 = TokenElevation
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(info);
+            CloseHandle(token);
+        }
+    }
+
     // 토큰의 사용자 계정 이름 (도메인\사용자). 권한이 없으면 빈 문자열.
     internal static string QueryUserName(IntPtr process)
     {
